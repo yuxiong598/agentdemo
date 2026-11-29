@@ -1,0 +1,8 @@
+Host opsagent-tunnel
+    HostName server.example.com
+    User deploy
+    Port 22
+    LocalForward 127.0.0.1:8010 127.0.0.1:8010
+    ExitOnForwardFailure yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3

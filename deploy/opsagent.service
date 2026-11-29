@@ -1,0 +1,23 @@
+[Unit]
+Description=OpsAgent monitoring and diagnostics
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=opsagent
+Group=opsagent
+WorkingDirectory=/opt/opsagent
+Environment=OPSAGENT_DISK_PATH=/
+Environment=OPSAGENT_ALERT_DB_PATH=/var/lib/opsagent/alerts.sqlite3
+EnvironmentFile=/etc/opsagent/opsagent.env
+StateDirectory=opsagent
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+ExecStart=/opt/opsagent/.venv/bin/uvicorn pythonproject9.main:app --host 127.0.0.1 --port 8010 --workers 1
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
