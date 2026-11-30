@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -11,7 +13,7 @@ from pythonproject9.schemas.tools import (
     MemoryToolArguments,
     ProcessToolArguments,
 )
-from pythonproject9.tools import executor
+from pythonproject9.tools import diagnostic_output, executor
 from pythonproject9.tools.registry import TOOL_DEFINITIONS
 
 
@@ -182,3 +184,15 @@ def test_system_info_tool_rejects_target_argument(monkeypatch):
     monkeypatch.setattr(executor, "collect_system_info", unexpected_collection)
     with pytest.raises(executor.ToolExecutionError, match="系统环境查询工具参数不合法"):
         executor.execute_tool("get_system_info", '{"host": "other-server"}')
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_command_output_cap_excludes_incomplete_line(stream):
+    async def run():
+        async with asyncio.timeout(5):
+            return await diagnostic_output.read_command(
+                sys.executable, "-c", f"import sys; sys.{stream}.write('ready\\n' + 'x' * 1000000)",
+                byte_limit=16, include_stderr=stream == "stderr",
+            )
+
+    assert asyncio.run(run()) == (0, "ready", True)

@@ -10,6 +10,11 @@ from pythonproject9.schemas.llm import ChatCompletionResponse
 class LLMRequestError(Exception):
     """模型请求失败或返回了无法解析的响应。"""
 
+
+class LLMTimeoutError(LLMRequestError):
+    """模型请求超过时限。"""
+
+
 async def request_chat_completion(
         client: httpx.AsyncClient,
         settings: LLMSettings,
@@ -47,7 +52,7 @@ async def request_chat_completion(
             response.raise_for_status()
 
     except (TimeoutError, httpx.TimeoutException) as exc:
-        raise LLMRequestError("模型请求超时。") from exc
+        raise LLMTimeoutError("模型请求超时。") from exc
 
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code

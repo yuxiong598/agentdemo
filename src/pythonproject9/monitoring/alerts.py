@@ -5,25 +5,29 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 import httpx
 import psutil
 from pydantic import ValidationError
 
-from pythonproject9.agent.runner import run_graph_agent
-from pythonproject9.config import AlertSettings, DISK_PATH, LLMSettings
+from pythonproject9.config import AlertSettings, DiagnosisSettings, DISK_PATH, LLMSettings
 from pythonproject9.monitoring.alert_store import AlertStore, AlertTransition, PendingAlertEmail
 from pythonproject9.monitoring.collector import collect_disk, collect_memory, collect_top_memory_processes
+from pythonproject9.monitoring.health import probe_http_health
 from pythonproject9.monitoring.sampler import CpuSampler
 from pythonproject9.schemas.chat import ChatRequest
-from pythonproject9.schemas.monitoring import CpuSnapshot, DiskSnapshot, MemorySnapshot, ProcessMemorySnapshot
+from pythonproject9.schemas.monitoring import (
+    CpuSnapshot, DiskSnapshot, HttpHealthSnapshot, MemorySnapshot, ProcessMemorySnapshot,
+)
 from pythonproject9.service.alert_email import send_alert_email
+from pythonproject9.service.diagnosis import DiagnosisService
 
 
 logger = logging.getLogger(__name__)
 MIB = 1024**2
 GIB = 1024**3
-type AlertSnapshot = MemorySnapshot | DiskSnapshot | CpuSnapshot | ProcessMemorySnapshot
+type AlertSnapshot = MemorySnapshot | DiskSnapshot | CpuSnapshot | ProcessMemorySnapshot | HttpHealthSnapshot
 
 
 @dataclass(frozen=True)
@@ -45,10 +49,18 @@ METRICS = {
         "单进程内存占用", " MiB", ProcessMemorySnapshot,
         "请查询常驻内存占用最高的进程，依据 PID 和 RSS 说明观察结果。",
     ),
+    "http_health": AlertMetric(
+        "HTTP 健康检查", "", HttpHealthSnapshot,
+        "请用 check_http_health 重新检查该目标，并根据可用证据说明故障表现。",
+    ),
 }
 
 
 def _reading(snapshot: AlertSnapshot) -> float | None:
+    if isinstance(snapshot, HttpHealthSnapshot):
+        if snapshot.failed:
+            return 1
+        return 0 if snapshot.healthy else None
     if isinstance(snapshot, ProcessMemorySnapshot):
         maximum = max((process.rss_bytes for process in snapshot.processes), default=None)
         if maximum is None:
@@ -93,6 +105,8 @@ def _format_metrics(snapshot: AlertSnapshot) -> str:
             )
         case ProcessMemorySnapshot():
             return _process_details(snapshot)
+        case HttpHealthSnapshot():
+            return f"{collected_at}健康检查目标 {snapshot.target}\n探测结果 {snapshot.summary}"
 
 
 @dataclass
@@ -140,6 +154,7 @@ class AlertMonitor:
         llm_settings: LLMSettings,
         model_lock: asyncio.Lock,
         cpu_sampler: CpuSampler,
+        diagnosis: DiagnosisService | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -164,10 +179,21 @@ class AlertMonitor:
             ),
         }
         self._email_pending = asyncio.Event()
-        self._client = client
         self._llm_settings = llm_settings
         self._model_lock = model_lock
         self._cpu_sampler = cpu_sampler
+        self._diagnosis = diagnosis or DiagnosisService(
+            client, llm_settings, DiagnosisSettings(), store.diagnoses, cpu_sampler,
+        )
+        self._health_targets = self._diagnosis.settings.health_urls
+        self._health_timeout = self._diagnosis.settings.tool_timeout_seconds
+        self.latest_health: dict[str, HttpHealthSnapshot] = {}
+        for target in self._health_targets:
+            self._rules[f"http_health:{target}"] = AlertRule(
+                threshold=1, recovery_threshold=1,
+                trigger_samples=settings.health_trigger_samples,
+                recovery_samples=settings.health_recovery_samples,
+            )
 
     async def run(self) -> None:
         async with asyncio.TaskGroup() as tasks:
@@ -175,6 +201,8 @@ class AlertMonitor:
             tasks.create_task(self._watch_periodic("disk", lambda: collect_disk(self._disk_path)))
             tasks.create_task(self._watch_periodic("process", lambda: collect_top_memory_processes(limit=5)))
             tasks.create_task(self._watch_cpu())
+            for target, url in self._health_targets.items():
+                tasks.create_task(self._watch_http_health(target, str(url)))
             tasks.create_task(self._dispatch_emails())
 
     async def _watch_periodic(self, kind: str, collect: Callable[[], AlertSnapshot]) -> None:
@@ -191,6 +219,16 @@ class AlertMonitor:
             sequence = next_sequence
             await self.record_sample("cpu", snapshot)
 
+    async def _watch_http_health(self, target: str, url: str) -> None:
+        kind = f"http_health:{target}"
+        loop = asyncio.get_running_loop()
+        while True:
+            next_sample = loop.time() + self._settings.sample_interval_seconds
+            snapshot = await probe_http_health(target, url, timeout_seconds=self._health_timeout)
+            self.latest_health[target] = snapshot
+            await self.record_sample(kind, snapshot)
+            await asyncio.sleep(max(0, next_sample - loop.time()))
+
     async def sample_once(self, kind: str, collect: Callable[[], AlertSnapshot]) -> None:
         try:
             snapshot = await asyncio.to_thread(collect)
@@ -203,25 +241,31 @@ class AlertMonitor:
     async def record_sample(self, kind: str, snapshot: AlertSnapshot) -> None:
         rule_key = self._disk_rule_key if kind == "disk" else kind
         rule = self._rules[kind]
-        metric = METRICS[kind]
+        metric = METRICS[kind.partition(":")[0]]
         try:
             active_id = await asyncio.to_thread(self._store.active_alert_id, rule_key)
             rule.restore_active(active_id is not None)
             transition = rule.evaluate(_reading(snapshot))
             if transition == "triggered":
-                summary = (
-                    f"{metric.label}连续 {rule.trigger_samples} 次"
-                    f"达到 {rule.threshold:g}{metric.unit}"
-                )
+                if isinstance(snapshot, HttpHealthSnapshot):
+                    summary = f"{snapshot.target} 健康检查连续 {rule.trigger_samples} 次失败"
+                else:
+                    summary = (
+                        f"{metric.label}连续 {rule.trigger_samples} 次"
+                        f"达到 {rule.threshold:g}{metric.unit}"
+                    )
                 await asyncio.to_thread(
                     self._store.open_alert,
                     rule_key, snapshot.collected_at, snapshot.model_dump_json(), summary,
                 )
             elif transition == "recovered" and active_id is not None:
-                summary = (
-                    f"{metric.label}连续 {rule.recovery_samples} 次"
-                    f"低于 {rule.recovery_threshold:g}{metric.unit}"
-                )
+                if isinstance(snapshot, HttpHealthSnapshot):
+                    summary = f"{snapshot.target} 健康检查连续 {rule.recovery_samples} 次成功"
+                else:
+                    summary = (
+                        f"{metric.label}连续 {rule.recovery_samples} 次"
+                        f"低于 {rule.recovery_threshold:g}{metric.unit}"
+                    )
                 await asyncio.to_thread(
                     self._store.recover_alert,
                     active_id, snapshot.collected_at, snapshot.model_dump_json(), summary,
@@ -254,14 +298,19 @@ class AlertMonitor:
         metric = METRICS[kind]
         snapshot = metric.snapshot_model.model_validate_json(email.metrics_json)
         body = f"{email.rule_summary}\n{_format_metrics(snapshot)}"
+        label = f"{snapshot.target} {metric.label}" if isinstance(snapshot, HttpHealthSnapshot) else metric.label
         if email.transition == "triggered":
-            subject = f"运维告警 | {metric.label}过高"
+            condition = "失败" if isinstance(snapshot, HttpHealthSnapshot) else "过高"
+            subject = f"运维告警 | {label}{condition}"
             if kind == "memory":
                 body += f"\n\n{await self._process_evidence()}"
             diagnosis = await self._diagnosis_for_alert(email, metric, snapshot)
             body += f"\n\n自动诊断\n{diagnosis}"
+            task_id = await asyncio.to_thread(self._store.diagnoses.for_alert, email.alert_id)
+            if task_id is not None:
+                body += f"\n诊断任务 ID：{task_id}"
         else:
-            subject = f"运维恢复 | {metric.label}已恢复"
+            subject = f"运维恢复 | {label}已恢复"
 
         if await asyncio.to_thread(self._store.claim_email, email.alert_id, email.transition):
             sent = await send_alert_email(self._settings, subject, body)
@@ -273,9 +322,16 @@ class AlertMonitor:
         if email.diagnosis is not None:
             return email.diagnosis
         if not await asyncio.to_thread(self._store.claim_diagnosis, email.alert_id):
+            # The report can commit before the alert's email text is saved.
+            task_id = await asyncio.to_thread(self._store.diagnoses.for_alert, email.alert_id)
+            if task_id is not None:
+                task = await asyncio.to_thread(self._store.diagnoses.get, task_id)
+                if task is not None and task.status == "succeeded" and task.answer is not None:
+                    await asyncio.to_thread(self._store.save_diagnosis, email.alert_id, task.answer)
+                    return task.answer
             return "上次自动诊断已启动，暂无可用结果。请查看本邮件中的采集数据。"
 
-        diagnosis = await self._diagnose(metric, snapshot)
+        diagnosis = await self._diagnose(email.alert_id, metric, snapshot)
         await asyncio.to_thread(self._store.save_diagnosis, email.alert_id, diagnosis)
         return diagnosis
 
@@ -288,30 +344,26 @@ class AlertMonitor:
 
         return _process_details(snapshot)
 
-    async def _diagnose(self, metric: AlertMetric, snapshot: AlertSnapshot) -> str:
-        if not self._llm_settings.api_key.get_secret_value().strip():
-            return "模型 API Key 未配置。"
-
+    async def _diagnose(self, alert_id: int, metric: AlertMetric, snapshot: AlertSnapshot) -> str:
+        trigger = (
+            f"目标别名 {snapshot.target}，探测结果 {snapshot.summary}。"
+            if isinstance(snapshot, HttpHealthSnapshot) else f"触发读数 {_reading(snapshot)}{metric.unit}。"
+        )
         request = ChatRequest(question=(
             f"后台触发{metric.label}告警。采集时间 {snapshot.collected_at.isoformat()}，"
-            f"触发读数 {_reading(snapshot)}{metric.unit}。"
+            f"{trigger}"
             f"{metric.diagnosis_prompt}请简要说明采集到的证据、可能原因和后续检查建议。"
             "明确区分告警时的原始快照与后续采样。"
         ))
-        timeout = self._settings.diagnosis_timeout_seconds
         try:
-            async with asyncio.timeout(timeout):
-                async with self._model_lock:
-                    reply = await run_graph_agent(
-                        self._client,
-                        self._llm_settings,
-                        request,
-                        max_model_calls=3,
-                        max_tool_calls=4,
-                        total_timeout_seconds=timeout,
-                        cpu_sampler=self._cpu_sampler,
-                    )
+            reply = await self._diagnosis.run(
+                uuid4(), request, source="alert", alert_id=alert_id,
+                timeout_seconds=self._settings.diagnosis_timeout_seconds, lock=self._model_lock,
+                health_alert=snapshot if isinstance(snapshot, HttpHealthSnapshot) else None,
+            )
             return reply.answer
         except Exception as exc:
             logger.warning("Automatic diagnosis unavailable (%s)", type(exc).__name__)
+            if not self._llm_settings.api_key.get_secret_value().strip():
+                return "模型 API Key 未配置。"
             return "自动诊断暂时不可用，请查看本邮件中的采集数据。"

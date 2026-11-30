@@ -1,4 +1,7 @@
-from typing import Any,Literal
+import asyncio
+import json
+from time import perf_counter
+from typing import Any, Literal
 
 from langgraph.runtime import Runtime
 from langgraph.graph import END, START, StateGraph
@@ -6,10 +9,9 @@ from langgraph.graph import END, START, StateGraph
 from pythonproject9.agent.context import AgentContext
 from pythonproject9.agent.loop import AgentError, execute_requested_tools
 from pythonproject9.agent.state import AgentState
-from pythonproject9.llm.client import request_chat_completion
+from pythonproject9.llm.client import LLMTimeoutError, request_chat_completion
 from pythonproject9.schemas.llm import TokenUsage
 from pythonproject9.schemas.chat import ChatReply
-from pythonproject9.tools.registry import TOOL_DEFINITIONS
 
 
 async def call_model(
@@ -21,12 +23,47 @@ async def call_model(
     if state["model_calls"] >= context.max_model_calls:
         raise AgentError("模型调用次数已达上限。")
 
-    result = await request_chat_completion(
-        context.client,
-        context.settings,
-        state["messages"],
-        tools=TOOL_DEFINITIONS,
-    )
+    settings = context.settings
+    policy = context.diagnosis_settings
+    estimated_input = 0
+    if policy is not None:
+        # Provider tokenizers and message templates vary. Reserve from the
+        # serialized request, then reconcile with the provider's usage.
+        serialized = json.dumps(
+            {"messages": state["messages"], "tools": context.tools},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        estimated_input = len(serialized.encode("utf-8")) + 64
+        remaining = policy.token_budget - context.tokens_charged - estimated_input
+        if remaining <= 0:
+            raise AgentError("任务剩余 Token 预算不足，未发起下一轮模型调用。")
+        if remaining < settings.max_output_tokens:
+            settings = settings.model_copy(update={"max_output_tokens": remaining})
+
+    audit = context.audit
+    round_number = state["model_calls"] + 1
+    if audit is not None:
+        await audit.record("model_started", {"round": round_number})
+    started = perf_counter()
+    try:
+        result = await request_chat_completion(
+            context.client, settings, state["messages"], tools=context.tools,
+        )
+    except (asyncio.CancelledError, Exception) as exc:
+        if audit is not None:
+            audit.usage = None
+            status = "failed"
+            if isinstance(exc, asyncio.CancelledError):
+                status = "cancelled"
+            elif isinstance(exc, LLMTimeoutError):
+                status = "timed_out"
+            await audit.record("model_finished", {
+                "round": round_number, "usage": None,
+                "status": status,
+                "elapsed_ms": round((perf_counter() - started) * 1000),
+            })
+        raise
+    elapsed_ms = round((perf_counter() - started) * 1000)
 
     total_usage = state["total_usage"]
     usage_complete = state["usage_complete"]
@@ -48,6 +85,19 @@ async def call_model(
                 + result.usage.total_tokens
             ),
         )
+
+    if policy is not None:
+        charge = estimated_input + settings.max_output_tokens if result.usage is None else result.usage.total_tokens
+        context.tokens_charged += charge
+    if audit is not None:
+        audit.usage = total_usage if usage_complete else None
+        await audit.record("model_finished", {
+            "round": round_number, "status": "succeeded", "elapsed_ms": elapsed_ms,
+            "usage": result.usage.model_dump() if result.usage is not None else None,
+            "budget_charged_tokens": context.tokens_charged,
+        })
+    if policy is not None and context.tokens_charged > policy.token_budget:
+        raise AgentError("模型报告的用量超过任务 Token 预算，诊断已停止。")
 
     return {
         "model_calls": state["model_calls"] + 1,
@@ -74,6 +124,9 @@ async def execute_tools(
 
     if state["model_calls"] >= context.max_model_calls:
         raise AgentError("模型调用次数已达上限，停止执行工具。")
+    policy = context.diagnosis_settings
+    if policy is not None and context.tokens_charged >= policy.token_budget:
+        raise AgentError("任务 Token 预算已用尽，停止执行工具。")
 
     sampler = context.cpu_sampler
     results = await execute_requested_tools(
@@ -82,6 +135,9 @@ async def execute_tools(
             context.max_tool_calls - state["tool_calls_used"]
         ),
         cpu_snapshot=sampler.latest if sampler is not None else None,
+        diagnosis_settings=context.diagnosis_settings,
+        audit=context.audit,
+        health_alert=context.health_alert,
     )
 
     messages = [

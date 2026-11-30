@@ -1,19 +1,55 @@
-from http.client import responses
-
-from fastapi import APIRouter
-from fastapi import HTTPException
-from fastapi import Request
-from fastapi import Query
-from httpx import HTTPError
+import sqlite3
 from typing import Annotated
 
+from fastapi import APIRouter, HTTPException, Query, Request
+
 from pythonproject9.config import DISK_PATH
+from pythonproject9.monitoring.alert_store import AlertStore
+from pythonproject9.monitoring.alerts import AlertMonitor
 from pythonproject9.monitoring.collector import collect_memory,collect_disk,collect_top_memory_processes
+from pythonproject9.schemas.alerts import AlertHistoryFilter, AlertHistoryPage
 from pythonproject9.schemas.monitoring import MemorySnapshot, DiskSnapshot,ProcessMemorySnapshot
 from pythonproject9.monitoring.sampler import CpuSampler
-from pythonproject9.schemas.monitoring import CpuSnapshot
+from pythonproject9.schemas.monitoring import CpuSnapshot, HealthTargetStatus
 
 router = APIRouter(prefix="/monitoring",tags=["服务器监控"])
+
+
+@router.get("/health", response_model=list[HealthTargetStatus])
+async def read_health(request: Request) -> list[HealthTargetStatus]:
+    monitor: AlertMonitor | None = request.app.state.alert_monitor
+    snapshots = monitor.latest_health if monitor is not None else {}
+    targets = []
+    for target in sorted(request.app.state.diagnosis.settings.health_urls):
+        snapshot = snapshots.get(target)
+        if monitor is None:
+            status = "paused"
+        elif request.app.state.alert_task.done():
+            status = "unavailable"
+        elif snapshot is None:
+            status = "pending"
+        elif snapshot.healthy:
+            status = "healthy"
+        elif snapshot.failed:
+            status = "failed"
+        else:
+            status = "unexpected"
+        targets.append(HealthTargetStatus(target=target, status=status, last_check=snapshot))
+    return targets
+
+
+@router.get("/alerts", response_model=AlertHistoryPage)
+def read_alerts(
+    request: Request,
+    status: AlertHistoryFilter = "all",
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    before_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+) -> AlertHistoryPage:
+    store: AlertStore = request.app.state.alert_store
+    try:
+        return store.history(status, limit, before_id)
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="告警记录暂时无法读取。") from exc
 
 @router.get("/memory",response_model=MemorySnapshot)
 def read_memory()->MemorySnapshot:

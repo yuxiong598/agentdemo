@@ -2,10 +2,12 @@ import os
 from email.errors import HeaderParseError
 from email.headerregistry import Address
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from pythonproject9.schemas.tools import ToolTarget
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,6 +30,77 @@ class LLMSettings(BaseSettings):
     api_key: SecretStr = SecretStr("")
     timeout_seconds: float = Field(default=30, gt=0, le=120)
     max_output_tokens: int = Field(default=512, ge=1, le=2048)
+
+
+type ServiceUnit = Annotated[
+    str, Field(max_length=200, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service$")
+]
+
+type DockerName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+
+
+class ComposeTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$")]
+    service: DockerName
+
+
+type DockerTarget = DockerName | ComposeTarget
+
+
+class DiagnosisSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="OPSAGENT_DIAGNOSIS_",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        hide_input_in_errors=True,
+        extra="ignore",
+    )
+
+    services: dict[ToolTarget, ServiceUnit] = Field(default_factory=dict, max_length=30)
+    health_urls: dict[ToolTarget, HttpUrl] = Field(default_factory=dict, max_length=30)
+    journal_units: dict[ToolTarget, ServiceUnit] = Field(default_factory=dict, max_length=30)
+    docker_targets: dict[ToolTarget, DockerTarget] = Field(default_factory=dict, max_length=30)
+    docker_log_window_seconds: int = Field(default=300, ge=30, le=3600)
+    tool_timeout_seconds: float = Field(default=5, gt=0, le=30)
+    log_lines: int = Field(default=30, ge=1, le=100)
+    log_max_chars: int = Field(default=3000, ge=100, le=10000)
+    token_budget: int = Field(default=65536, ge=1, le=1000000)
+
+    @field_validator("health_urls")
+    @classmethod
+    def reject_url_credentials(cls, urls: dict[str, HttpUrl]) -> dict[str, HttpUrl]:
+        if any(url.username or url.password for url in urls.values()):
+            raise ValueError("健康检查 URL 不得包含登录凭据。")
+        return urls
+
+
+class KnowledgeSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="OPSAGENT_KNOWLEDGE_",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        str_strip_whitespace=True,
+        hide_input_in_errors=True,
+        extra="ignore",
+    )
+
+    enabled: bool = True
+    directory: Path = Path(__file__).with_name("knowledge") / "docs"
+    semantic_enabled: bool = True
+    bge_cache_dir: Path | None = None
+    max_results: int = Field(default=3, ge=1, le=6)
+
+    @field_validator("directory")
+    @classmethod
+    def resolve_directory(cls, path: Path) -> Path:
+        return PROJECT_ROOT / path
+
+    @field_validator("bge_cache_dir")
+    @classmethod
+    def resolve_bge_cache_dir(cls, path: Path | None) -> Path | None:
+        return PROJECT_ROOT / path if path is not None else None
 
 
 class AlertSettings(BaseSettings):
@@ -58,6 +131,8 @@ class AlertSettings(BaseSettings):
     process_trigger_samples: int = Field(default=3, ge=1)
     process_recovery_mib: float = Field(default=1536, gt=0, allow_inf_nan=False)
     process_recovery_samples: int = Field(default=2, ge=1)
+    health_trigger_samples: int = Field(default=3, ge=1)
+    health_recovery_samples: int = Field(default=2, ge=1)
     diagnosis_timeout_seconds: float = Field(default=20, gt=0, le=120)
     db_path: Path = PROJECT_ROOT / "data" / "alerts.sqlite3"
     smtp_host: str = ""

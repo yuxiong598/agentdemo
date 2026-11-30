@@ -228,3 +228,5 @@ __marimo__/
 *.py[cod]
 /.env
 data/
+/frontend/node_modules/
+/src/pythonproject9/console_dist/

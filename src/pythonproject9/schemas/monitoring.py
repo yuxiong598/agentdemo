@@ -1,5 +1,9 @@
-from pydantic import BaseModel,Field
 from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from pythonproject9.schemas.tools import ToolTarget
 
 class MemorySnapshot(BaseModel):
     collected_at: datetime
@@ -46,3 +50,32 @@ class SystemInfoSnapshot(BaseModel):
     linux_distribution: str | None = Field(description="Linux 发行版名称及版本（如可用）")
     architecture: str | None
     logical_cpu_count: int | None = Field(gt=0, description="操作系统报告的逻辑 CPU 核数")
+
+
+class HttpHealthSnapshot(BaseModel):
+    target: ToolTarget
+    collected_at: datetime
+    status_code: int | None = None
+    error: Literal["timeout", "connection"] | None = None
+
+    @property
+    def healthy(self) -> bool:
+        return self.status_code is not None and 200 <= self.status_code < 300
+
+    @property
+    def summary(self) -> str:
+        if self.status_code is not None:
+            return f"HTTP {self.status_code}"
+        if self.error == "timeout":
+            return "HTTP 健康检查超时"
+        return "HTTP 健康检查无法连接目标"
+
+    @property
+    def failed(self) -> bool:
+        return self.error is not None or (self.status_code is not None and 500 <= self.status_code < 600)
+
+
+class HealthTargetStatus(BaseModel):
+    target: ToolTarget
+    status: Literal["pending", "healthy", "failed", "unexpected", "paused", "unavailable"]
+    last_check: HttpHealthSnapshot | None

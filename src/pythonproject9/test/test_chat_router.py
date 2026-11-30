@@ -3,6 +3,7 @@ import json
 from contextlib import suppress
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 import pythonproject9.main as main_module
-from pythonproject9.config import LLMSettings
+from pythonproject9.config import DiagnosisSettings, KnowledgeSettings, LLMSettings
 from pythonproject9.schemas.monitoring import CpuSnapshot, SystemInfoSnapshot
 
 
@@ -329,6 +330,7 @@ def test_diagnosis_returns_all_tool_results_over_two_rounds(
     }
     assert evidence.keys() == tool_names
     assert all("collected_at" in item for item in evidence.values())
+    assert {item.pop("evidence_id") for item in evidence.values()} == {"E1", "E2", "E3", "E4", "E5"}
     assert evidence["get_disk"]["path"] == str(disk_path)
     assert evidence["get_disk"]["free_bytes"] == 600
     assert evidence["get_cpu"] == cpu.model_dump(mode="json")
@@ -407,11 +409,11 @@ def test_diagnosis_duplicate_calls_do_not_execute(chat_client, model_backend, mo
 
 def test_diagnosis_total_timeout_releases_lock(chat_client, model_backend, monkeypatch):
     from pythonproject9.agent.runner import run_graph_agent
-    from pythonproject9.router import diagnosis
+    from pythonproject9.service import diagnosis
 
-    async def short_agent(client, settings, request, *, cpu_sampler):
+    async def short_agent(client, settings, request, **kwargs):
         return await run_graph_agent(
-            client, settings, request, total_timeout_seconds=0.1, cpu_sampler=cpu_sampler
+            client, settings, request, **(kwargs | {"total_timeout_seconds": 0.1}),
         )
 
     monkeypatch.setattr(diagnosis, "run_graph_agent", short_agent)
@@ -423,4 +425,264 @@ def test_diagnosis_total_timeout_releases_lock(chat_client, model_backend, monke
     assert response.json() == {"detail": "Agent 任务总耗时超过限制。"}
     assert len(model_backend.calls) == 1
     assert not main_module.app.state.chat_lock.locked()
+    task = chat_client.get("/api/diagnosis/" + response.headers["X-Diagnosis-Task-ID"]).json()
+    assert task["status"] == "timed_out"
+    assert task["events"][-1]["kind"] == "task_finished"
+
+
+def test_service_503_diagnosis_persists_redacted_evidence(chat_client, model_backend, monkeypatch):
+    from pythonproject9.monitoring import health
+    from pythonproject9.tools import service_checks
+
+    main_module.app.state.diagnosis.settings = DiagnosisSettings(
+        _env_file=None, services={"web": "web.service"}, journal_units={"web": "web.service"},
+        health_urls={"web": "http://127.0.0.1:8080/health"},
+    )
+
+    class UnreadBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("Health checks must not read response bodies")
+            yield b""
+
+    def health_endpoint(request):
+        assert request.method == "GET"
+        assert str(request.url) == "http://127.0.0.1:8080/health"
+        assert "Authorization" not in request.headers
+        return httpx.Response(503, stream=UnreadBody())
+
+    def create_client(**kwargs):
+        assert kwargs == {"trust_env": False, "follow_redirects": False}
+        return httpx.AsyncClient(transport=httpx.MockTransport(health_endpoint), **kwargs)
+
+    async def systemd_command(*args, byte_limit):
+        assert args[-1] == "web.service"
+        assert byte_limit <= 65536
+        if args[0] == "systemctl":
+            return 0, "LoadState=loaded\nActiveState=failed\nExecMainStatus=1\n", False
+        assert args[:2] == ("journalctl", "--quiet")
+        return 0, (
+            'connection failed password="first value"\n'
+            'connection failed password="second value"\n'
+            'Authorization: Bearer upstream-key\n'
+        ), False
+
+    monkeypatch.setattr(health, "httpx", SimpleNamespace(AsyncClient=create_client))
+    monkeypatch.setattr(service_checks, "read_command", systemd_command)
+    tools = ["get_service_status", "check_http_health", "get_service_logs"]
+    usage = {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+    model_backend.responses = [
+        {"choices": [{
+            "message": {"role": "assistant", "tool_calls": [
+                {"id": name, "type": "function", "function": {
+                    "name": name, "arguments": '{"target":"web"}',
+                }} for name in tools
+            ]},
+            "finish_reason": "tool_calls",
+        }], "usage": usage},
+        {"choices": [{
+            "message": {"role": "assistant", "content": json.dumps({
+                "observations": ["健康端点返回 503"],
+                "possible_causes": [{"description": "服务启动失败", "evidence_ids": ["E1", "E3", "E99"]}],
+                "verification_steps": ["检查服务启动配置"],
+            })},
+            "finish_reason": "stop",
+        }], "usage": usage},
+    ]
+
+    response = chat_client.post("/api/diagnosis", json={"question": "检查 web 为何返回 503"})
+    assert response.status_code == 200
+    assert "503" in response.json()["answer"]
+    task = chat_client.get("/api/diagnosis/" + response.headers["X-Diagnosis-Task-ID"]).json()
+    assert (task["source"], task["status"]) == ("manual", "succeeded")
+    assert task["usage"] == {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60}
+    assert task["elapsed_ms"] >= 0
+    assert task["report"]["possible_causes"][0]["evidence_ids"] == ["E1", "E3"]
+    assert [item["tool"] for item in task["report"]["evidence"]] == tools
+    assert all(item["collected_at"] for item in task["report"]["evidence"])
+    outcomes = [event["details"] for event in task["events"] if event["kind"] == "tool_finished"]
+    assert outcomes[0]["result"]["ActiveState"] == "failed"
+    assert outcomes[1]["result"]["status_code"] == 503
+    assert outcomes[2]["result"]["excerpt"] == (
+        "connection failed password=[REDACTED]\nAuthorization: [REDACTED]"
+    )
+    assert task["events"][-1]["details"]["status"] == "succeeded"
+    for secret in ("first value", "second value", "upstream-key"):
+        assert secret not in json.dumps(task)
+        assert secret.encode() not in model_backend.calls[1].content
+
+
+def test_service_targets_and_per_tool_timeout(chat_client, model_backend, monkeypatch):
+    from pythonproject9.tools import service_checks
+
+    main_module.app.state.diagnosis.settings = DiagnosisSettings(
+        _env_file=None, health_urls={"web": "http://127.0.0.1:8080/health"}, tool_timeout_seconds=0.01,
+    )
+    attempts = []
+
+    async def slow_check(target, url):
+        attempts.append(url)
+        await asyncio.sleep(1)
+        pytest.fail("The tool should have been cancelled")
+
+    monkeypatch.setattr(service_checks, "probe_http_health", slow_check)
+    model_backend.responses = [{"choices": [{
+        "message": {"role": "assistant", "tool_calls": [
+            {"id": target, "type": "function", "function": {
+                "name": "check_http_health", "arguments": json.dumps({"target": target}),
+            }} for target in ("other", "web")
+        ]},
+        "finish_reason": "tool_calls",
+    }]}]
+    response = chat_client.post("/api/diagnosis", json={"question": "检查两个健康端点"})
+    assert response.status_code == 200
+    assert attempts == ["http://127.0.0.1:8080/health"]
+    task = chat_client.get("/api/diagnosis/" + response.headers["X-Diagnosis-Task-ID"]).json()
+    outcomes = [event["details"] for event in task["events"] if event["kind"] == "tool_finished"]
+    assert [outcome["status"] for outcome in outcomes] == ["failed", "timed_out"]
+    assert task["report"]["evidence"] == []
+
+
+def test_diagnosis_budget_preflight_denies_model_call(chat_client, model_backend):
+    main_module.app.state.diagnosis.settings = DiagnosisSettings(_env_file=None, token_budget=10)
+    response = chat_client.post("/api/diagnosis", json={"question": "检查内存"})
+    assert response.status_code == 503
+    assert model_backend.calls == []
+    task = chat_client.get("/api/diagnosis/" + response.headers["X-Diagnosis-Task-ID"]).json()
+    assert task["status"] == "failed"
+    assert task["usage"] is None
+    assert "Token 预算不足" in task["error"]
+
+
+def test_usage_missing_reserves_budget_and_retains_completed_tool_events(chat_client, model_backend):
+    from pythonproject9.agent.runner import build_initial_state
+    from pythonproject9.schemas.chat import ChatRequest
+    from pythonproject9.tools.registry import TOOL_DEFINITIONS
+
+    question = "检查内存"
+    messages = build_initial_state(ChatRequest(question=question), structured=True)["messages"]
+    request_bytes = len(json.dumps(
+        {"messages": messages, "tools": TOOL_DEFINITIONS}, ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8"))
+    output_cap = model_backend.settings.max_output_tokens
+    main_module.app.state.diagnosis.settings = DiagnosisSettings(
+        _env_file=None, token_budget=request_bytes + 64 + output_cap + 1,
+    )
+    model_backend.responses = [{"choices": [{
+        "message": {"role": "assistant", "tool_calls": [{
+            "id": "memory", "type": "function", "function": {"name": "get_memory", "arguments": "{}"},
+        }]},
+        "finish_reason": "tool_calls",
+    }]}]
+    response = chat_client.post("/api/diagnosis", json={"question": question})
+    assert response.status_code == 503
+    assert len(model_backend.calls) == 1
+    task = chat_client.get("/api/diagnosis/" + response.headers["X-Diagnosis-Task-ID"]).json()
+    assert task["usage"] is None
+    usage_event = next(event["details"] for event in task["events"] if event["kind"] == "model_finished")
+    assert usage_event["usage"] is None
+    assert usage_event["budget_charged_tokens"] == task["token_budget"] - 1
+    assert any(event["kind"] == "tool_finished" for event in task["events"])
+
+
+def _sse_records(body):
+    records = []
+    for item in body.split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in item.splitlines() if ": " in line)
+        if "event" in fields:
+            records.append((fields["event"], fields.get("id"), json.loads(fields["data"])))
+    return records
+
+
+def test_async_diagnosis_returns_id_then_streams_and_replays_after_cursor(model_backend):
+    async def exercise():
+        model_backend.started = asyncio.Event()
+        model_backend.release = asyncio.Event()
+        async with main_module.app.router.lifespan_context(main_module.app):
+            transport = httpx.ASGITransport(app=main_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                submitted = await client.post("/api/diagnosis/tasks", json={"question": "检查内存"})
+                assert submitted.status_code == 202
+                task_id = submitted.json()["task_id"]
+                task_url = f"/api/diagnosis/{task_id}"
+                assert submitted.headers["Location"] == task_url
+                assert submitted.headers["X-Diagnosis-Task-ID"] == task_id
+                await asyncio.wait_for(model_backend.started.wait(), timeout=2)
+                running = (await client.get(task_url)).json()
+                assert running["status"] == "running"
+                assert [event["kind"] for event in running["events"]] == ["task_started", "model_started"]
+                busy = await client.post("/api/diagnosis/tasks", json={"question": "另一个任务"})
+                assert busy.status_code == 429
+
+                replay = asyncio.create_task(client.get(task_url + "/events"))
+                model_backend.release.set()
+                response = await asyncio.wait_for(replay, timeout=3)
+                assert response.headers["content-type"].startswith("text/event-stream")
+                assert response.headers["cache-control"] == "no-cache"
+                full = _sse_records(response.text)
+                assert [event[2]["kind"] for event in full[:-1]] == [
+                    "task_started", "model_started", "model_finished", "task_finished",
+                ]
+                assert full[-1] == ("stream_end", None, {"status": "succeeded"})
+
+                resumed = await client.get(
+                    task_url + "/events", params={"after": full[0][1]}, headers={"Last-Event-ID": full[1][1]},
+                )
+                assert _sse_records(resumed.text) == full[2:]
+                refreshed = await client.get(task_url + "/events", params={"after": full[-2][1]})
+                assert _sse_records(refreshed.text) == [full[-1]]
+                detail = (await client.get(task_url)).json()
+                assert detail["answer"] == "Test reply"
+                assert [event["sequence"] for event in detail["events"]] == [int(item[1]) for item in full[:-1]]
+                assert len(model_backend.calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_async_diagnosis_shutdown_records_cancellation_and_releases_lock(model_backend):
+    async def exercise():
+        model_backend.started = asyncio.Event()
+        model_backend.release = asyncio.Event()
+        async with main_module.app.router.lifespan_context(main_module.app):
+            transport = httpx.ASGITransport(app=main_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                response = await client.post("/api/diagnosis/tasks", json={"question": "检查内存"})
+                await asyncio.wait_for(model_backend.started.wait(), timeout=2)
+        task_id = UUID(response.json()["task_id"])
+        task = await asyncio.to_thread(main_module.app.state.diagnosis.store.get, task_id)
+        assert task.status == "cancelled"
+        assert task.events[-1].kind == "task_finished"
+        assert not main_module.app.state.chat_lock.locked()
+
+    asyncio.run(exercise())
+
+
+def test_diagnosis_events_validates_task_and_cursor(chat_client):
+    task_url = f"/api/diagnosis/{uuid4()}/events"
+    assert chat_client.get(task_url).status_code == 404
+    assert chat_client.get(task_url, headers={"Last-Event-ID": "invalid"}).status_code == 422
+    assert chat_client.get(task_url, params={"after": str(2**63)}).status_code == 422
+
+
+def test_diagnosis_report_persists_runbook_citations(monkeypatch, model_backend, tmp_path):
+    runbooks = tmp_path / "runbooks"
+    runbooks.mkdir()
+    (runbooks / "web.md").write_text("# HTTP 503\n\n## 服务验证\n\n核对上游健康地址。", encoding="utf-8")
+    monkeypatch.setattr(main_module, "KnowledgeSettings", lambda: KnowledgeSettings(_env_file=None, directory=runbooks))
+    model_backend.responses = [{"choices": [{
+        "message": {"role": "assistant", "content": json.dumps({
+            "observations": ["正在排查 HTTP 503。"],
+            "possible_causes": [{"description": "上游状态需验证", "evidence_ids": ["K1", "K88"]}],
+            "verification_steps": ["检查健康地址"],
+        })},
+        "finish_reason": "stop",
+    }]}]
+    with TestClient(main_module.app) as client:
+        response = client.post("/api/diagnosis", json={"question": "排查 HTTP 503"})
+        assert response.status_code == 200
+        task_url = "/api/diagnosis/" + response.headers["X-Diagnosis-Task-ID"]
+        task = client.get(task_url).json()
+        assert task["report"]["sources"] == [{"evidence_id": "K1", "path": "web.md", "section": "HTTP 503 / 服务验证"}]
+        assert task["report"]["possible_causes"][0]["evidence_ids"] == ["K1"]
+        assert "核对上游健康地址" in json.loads(model_backend.calls[0].content)["messages"][1]["content"]
+        assert '"kind":"knowledge_source"' in client.get(task_url + "/events").text
 

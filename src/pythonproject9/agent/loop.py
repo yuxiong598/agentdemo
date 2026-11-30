@@ -1,18 +1,26 @@
 import asyncio
 import json
 import math
+from datetime import UTC, datetime
+from time import perf_counter
 from typing import Any
 
 import httpx
 
-from pythonproject9.config import LLMSettings
+from pythonproject9.agent.audit import DiagnosisAudit
+from pythonproject9.config import DiagnosisSettings, LLMSettings
 from pythonproject9.llm.client import request_chat_completion
 from pythonproject9.monitoring.sampler import CpuSampler
 from pythonproject9.schemas.chat import ChatReply, ChatRequest
+from pythonproject9.schemas.diagnosis import DiagnosisEvidence
 from pythonproject9.schemas.llm import AssistantMessage, TokenUsage
-from pythonproject9.schemas.monitoring import CpuSnapshot
+from pythonproject9.schemas.monitoring import CpuSnapshot, HttpHealthSnapshot
 from pythonproject9.tools.executor import ToolExecutionError, execute_tool
 from pythonproject9.tools.registry import TOOL_DEFINITIONS
+from pythonproject9.tools.service_checks import SERVICE_TOOLS, execute_service_tool
+
+
+_TOOL_NAMES = {definition["function"]["name"] for definition in TOOL_DEFINITIONS} | SERVICE_TOOLS.keys()
 
 
 class AgentError(Exception):
@@ -23,6 +31,9 @@ async def execute_requested_tools(
     remaining_calls: int,
     *,
     cpu_snapshot: CpuSnapshot | None = None,
+    diagnosis_settings: DiagnosisSettings | None = None,
+    audit: DiagnosisAudit | None = None,
+    health_alert: HttpHealthSnapshot | None = None,
 ) -> list[dict[str, str]]:
     calls = message.tool_calls or []
 
@@ -36,18 +47,52 @@ async def execute_requested_tools(
     results: list[dict[str, str]] = []
 
     for call in calls:
+        name = call.function.name
+        details = {"tool": name if name in _TOOL_NAMES else "unknown"}
+        if audit is not None:
+            audit.tool_attempts += 1
+            details["evidence_id"] = f"E{audit.tool_attempts}"
+            await audit.record("tool_started", details)
+
+        started = perf_counter()
+        status = "succeeded"
         try:
-            content = await asyncio.to_thread(
-                execute_tool,
-                name=call.function.name,
-                arguments=call.function.arguments,
-                cpu_snapshot=cpu_snapshot,
-            )
-        except ToolExecutionError as exc:
-            content = json.dumps(
-                {"error": str(exc)},
-                ensure_ascii=False,
-            )
+            timeout = diagnosis_settings.tool_timeout_seconds if diagnosis_settings is not None else None
+            async with asyncio.timeout(timeout):
+                if diagnosis_settings is not None and name in SERVICE_TOOLS:
+                    content = await execute_service_tool(
+                        name, call.function.arguments, diagnosis_settings, health_alert=health_alert,
+                    )
+                else:
+                    content = await asyncio.to_thread(
+                        execute_tool, name=name, arguments=call.function.arguments, cpu_snapshot=cpu_snapshot,
+                    )
+        except (ToolExecutionError, TimeoutError) as exc:
+            status = "timed_out" if isinstance(exc, TimeoutError) else "failed"
+            error = "工具执行超时。" if isinstance(exc, TimeoutError) else str(exc)
+            content = json.dumps({"error": error}, ensure_ascii=False)
+        except (asyncio.CancelledError, Exception) as exc:
+            if audit is not None:
+                await audit.record("tool_finished", {
+                    **details, "status": "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                    "elapsed_ms": round((perf_counter() - started) * 1000),
+                })
+            raise
+
+        if audit is not None:
+            result = json.loads(content)
+            if status == "succeeded":
+                evidence = DiagnosisEvidence(
+                    evidence_id=details["evidence_id"], tool=name,
+                    collected_at=result.get("collected_at", datetime.now(UTC)),
+                )
+                audit.evidence.append(evidence)
+                result["evidence_id"] = evidence.evidence_id
+                content = json.dumps(result, ensure_ascii=False)
+            await audit.record("tool_finished", {
+                **details, "status": status, "result": result,
+                "elapsed_ms": round((perf_counter() - started) * 1000),
+            })
 
         results.append(
             {
